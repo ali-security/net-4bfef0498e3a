@@ -1,0 +1,111 @@
+# Upstream golang.org/x/net has no GitHub Actions CI (it is tested on the Go
+# project's own TryBot/LUCI infrastructure), so this workflow is written from
+# scratch. It packages the module zip exactly as the module proxy does and runs
+# the project's own test suite (`go test ./...`, per CONTRIBUTING/README) on
+# Linux, macOS and Windows, against the Go releases supported when v0.45.0 was
+# tagged (go.mod declares go 1.24.0; Go 1.25 was current in October 2025).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Package patterns / go test args to run instead of ./... (empty = full suite)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.1'
+          cache: false
+
+      # Build the packaging helper in its own module OUTSIDE the checkout, so
+      # `go get` never touches this repository's go.mod/go.sum.
+      - name: Build module-zip helper
+        run: |
+          set -eux
+          HELPER=$(mktemp -d)
+          cp "$GITHUB_WORKSPACE/.github/create_mod.go" "$HELPER/"
+          cd "$HELPER"
+          go mod init example.com/mod
+          go get golang.org/x/mod@v0.28.0
+          go build -o "$RUNNER_TEMP/create_mod" .
+
+      # golang.org/x/mod/zip skips .git but DESCENDS into .github, so these
+      # seal helper files would otherwise leak into the zip as extra entries
+      # the public proxy artifact does not have (upstream ships no .github).
+      # .gitignore and .gitattributes are kept: they ARE part of the zip.
+      - name: Create module zip
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/out"
+          rm -rf "$GITHUB_WORKSPACE/.github"
+          "$RUNNER_TEMP/create_mod" \
+            golang.org/x/net v0.45.0 \
+            "$GITHUB_WORKSPACE" \
+            "$RUNNER_TEMP/out/v0.45.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.45.0.zip" | tail -5
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.45.0.zip
+          if-no-files-found: error
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: '1.24.7'
+          - os: ubuntu-latest
+            go: '1.25.1'
+          - os: macos-latest
+            go: '1.25.1'
+          - os: windows-latest
+            go: '1.25.1'
+    name: test (${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Windows would otherwise default to pwsh, where `set -eux` fails.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Module download/build cache keyed on go.sum.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Build
+        run: |
+          set -eux
+          go build ./...
+
+      # -vet=off: go test's built-in vet pass is a static-analysis gate, not a
+      # test. -json feeds the summarizer, which prints per-package results,
+      # every failure, every skip with its reason, and the pass count last.
+      - name: Test
+        run: |
+          # Actions runs bash with -e; collect both exit codes explicitly.
+          set +e -u
+          go test -json -vet=off ${{ inputs.test-filter || './...' }} > "$RUNNER_TEMP/test.json"
+          rc=$?
+          go run .github/test_summary/main.go < "$RUNNER_TEMP/test.json"
+          src=$?
+          echo "go test exit code: $rc, summarizer exit code: $src"
+          if [ "$rc" -ne 0 ] || [ "$src" -ne 0 ]; then exit 1; fi
